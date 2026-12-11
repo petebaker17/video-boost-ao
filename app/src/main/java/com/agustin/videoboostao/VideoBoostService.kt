@@ -612,7 +612,11 @@ class VideoBoostService : AccessibilityService() {
             onButton.windowId != panel.windowId || rootInActiveWindow != root ||
             !onButton.refresh() || !onButton.isVisibleToUser
         ) return
-        performGlobalAction(GLOBAL_ACTION_BACK)
+        if (performGlobalAction(GLOBAL_ACTION_BACK)) {
+            // El panel ya se verificó y se pidió cerrarlo. La protección
+            // contra un doble click durante su apertura ya no aplica.
+            lastEntryClickMs = 0L
+        }
     }
 
     /**
