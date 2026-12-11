@@ -109,11 +109,22 @@ class VideoBoostService : AccessibilityService() {
     private val handler = Handler(Looper.getMainLooper())
     private val attemptRunnable = Runnable { attemptActivation() }
     private val resetCheckRunnable = Runnable { confirmCameraGone() }
+    private val verifyRunnable = Runnable { verifyAndClose() }
 
     /** Modo de Pixel Camera según el selector de modos y el carrusel.
      *  [UNKNOWN] = no se lee ninguno (p. ej. un panel los tapa), que NO es lo
      *  mismo que haber cambiado de modo. */
-    private enum class CameraMode { VIDEO, MAGIC_CAPTURE, OTHER, UNKNOWN }
+    private enum class CameraMode { PHOTO, VIDEO, MAGIC_CAPTURE, OTHER, UNKNOWN }
+
+    private data class ModeReading(val mode: CameraMode, val videoTabChecked: Boolean = false)
+
+    private data class SettingsPanel(val mode: CameraMode, val camera: String, val windowId: Int)
+
+    private data class PendingToggle(
+        val mode: CameraMode,
+        val camera: String,
+        val button: AccessibilityNodeInfo,
+    )
 
     /** Video ya resuelto en esta sesión de cámara (activado, ya activo o
      *  desistido). Una vez por sesión, como siempre. */
@@ -138,7 +149,11 @@ class VideoBoostService : AccessibilityService() {
      *  después), o null si no lo abrimos. Va por modo y no como un booleano:
      *  con dos modos por sesión, resolver uno no puede cerrar con BACK un
      *  panel que se abrió para el otro, ni uno que abrió el usuario. */
-    private var panelOpenedFor: CameraMode? = null
+    private var openedPanel: SettingsPanel? = null
+    private var pendingToggle: PendingToggle? = null
+
+    /** Ventana donde se leyó la pestaña Foto antes de un cambio de modo. */
+    private var photoWindowId: Int? = null
 
     /** uptime del último click al botón de entrada (guarda anti-doble-click). */
     private var lastEntryClickMs = 0L
@@ -146,10 +161,8 @@ class VideoBoostService : AccessibilityService() {
     private var entryClicks = 0
     private var attempts = 0
 
-    /** Último modo leído y cuántas veces seguidas se leyó igual: la guarda de
-     *  estabilidad ([Prefs.modeConfirmReads]). Cuenta todas las lecturas, foto
-     *  y desconocido incluidos, porque un parpadeo tiene que reiniciar la
-     *  cuenta o la guarda no filtraría nada. */
+    /** Último modo legible y cuántas veces seguidas se leyó igual: la guarda
+     *  de estabilidad ([Prefs.modeConfirmReads]). */
     private var lastModeRead: CameraMode? = null
     private var sameModeReads = 0
 
@@ -234,11 +247,13 @@ class VideoBoostService : AccessibilityService() {
         // dejó el primer plano y resetear la sesión; nunca se inspecciona
         // ni toca nada fuera de la app de cámara elegida.
         if (pkg != cameraPackage()) {
-            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED &&
-                (videoHandled || magicHandled || attempts > 0) &&
-                !handler.hasCallbacks(resetCheckRunnable)
-            ) {
-                handler.postDelayed(resetCheckRunnable, RESET_CONFIRM_MS)
+            if (event.eventType == AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED) {
+                photoWindowId = null
+                if ((lastModeRead != null || videoHandled || magicHandled || attempts > 0) &&
+                    !handler.hasCallbacks(resetCheckRunnable)
+                ) {
+                    handler.postDelayed(resetCheckRunnable, RESET_CONFIRM_MS)
+                }
             }
             return
         }
@@ -246,7 +261,19 @@ class VideoBoostService : AccessibilityService() {
         // Actividad de la cámara: cancelar cualquier reset pendiente.
         handler.removeCallbacks(resetCheckRunnable)
 
-        if (sessionDone()) return
+        if (sessionDone() || pendingToggle != null) return
+
+        val watchingMode = when (lastModeRead) {
+            CameraMode.PHOTO, CameraMode.OTHER -> true
+            CameraMode.VIDEO -> videoHandled
+            CameraMode.MAGIC_CAPTURE -> magicHandled
+            else -> false
+        }
+        if (watchingMode && attempts == 0 && openedPanel == null && isModeSelectorEvent(event)) {
+            handler.removeCallbacks(attemptRunnable)
+            handler.post(attemptRunnable)
+            return
+        }
 
         // Throttle (no debounce): la ráfaga de eventos durante la carga del
         // visor no pospone el intento: el primero corre a los 150 ms del
@@ -255,6 +282,21 @@ class VideoBoostService : AccessibilityService() {
         if (!handler.hasCallbacks(attemptRunnable)) {
             val delay = if (videoHandled || magicHandled) MODE_WATCH_MS else ATTEMPT_DELAY_MS
             handler.postDelayed(attemptRunnable, delay)
+        }
+    }
+
+    /** Los cambios del selector adelantan la lectura. Los demás eventos mantienen el sondeo. */
+    private fun isModeSelectorEvent(event: AccessibilityEvent): Boolean {
+        val depth = when (event.eventType) {
+            AccessibilityEvent.TYPE_VIEW_CLICKED, AccessibilityEvent.TYPE_VIEW_SELECTED -> 8
+            AccessibilityEvent.TYPE_WINDOW_CONTENT_CHANGED -> 1
+            else -> return false
+        }
+        return generateSequence(event.source) { it.parent }.take(depth).any { node ->
+            val id = node.viewIdResourceName ?: return@any false
+            id == Selectors.PHOTO_SUPERMODE_TAG || id == Selectors.VIDEO_SUPERMODE_TAG ||
+                id.endsWith(Selectors.SUPERMODE_SWITCHER_SUFFIX) ||
+                id.endsWith(Selectors.MODE_CHIP_TEXT_SUFFIX)
         }
     }
 
@@ -286,7 +328,9 @@ class VideoBoostService : AccessibilityService() {
         magicHandled = false
         magicAbsent = false
         currentMode = null
-        panelOpenedFor = null
+        openedPanel = null
+        pendingToggle = null
+        photoWindowId = null
         lastEntryClickMs = 0L
         probing = false
         probeDone = false
@@ -299,6 +343,7 @@ class VideoBoostService : AccessibilityService() {
         modeLogged = false
         resetCounters()
         handler.removeCallbacks(attemptRunnable)
+        handler.removeCallbacks(verifyRunnable)
     }
 
     /** Contadores del modo en curso. [lastEntryClickMs] NO entra acá: la
@@ -311,6 +356,7 @@ class VideoBoostService : AccessibilityService() {
     }
 
     private fun attemptActivation() {
+        if (!Prefs.featureEnabled(this) || pendingToggle != null) return
         val camera = cameraPackage()
         idScan = null
 
@@ -350,14 +396,25 @@ class VideoBoostService : AccessibilityService() {
             return
         }
 
-        val read = readMode(root, camera)
+        val reading = readMode(root, camera)
+        val read = reading.mode
         // Con nuestro panel abierto el modo puede quedar tapado (en Magic
         // Capture no hay carrusel y el selector pierde sus pestañas): seguir
         // con el modo para el que se abrió.
-        val mode = if (read == CameraMode.UNKNOWN) panelOpenedFor ?: read else read
+        val mode = modeWithOpenPanel(root, camera, read)
+
+        // Si vimos Foto en esta misma ventana, la pestaña Video y su chip
+        // seleccionado confirman juntos el cambio. Al arrancar seguimos
+        // requiriendo la racha configurada, incluso si el carrusel dice Video.
+        val photoToVideo = reading.videoTabChecked && photoWindowId == root.windowId
+        when (read) {
+            CameraMode.PHOTO -> photoWindowId = root.windowId
+            CameraMode.UNKNOWN -> Unit
+            else -> photoWindowId = null
+        }
 
         // La cuenta va sobre la lectura CRUDA, no sobre el modo con respaldo:
-        // [panelOpenedFor] es una inferencia nuestra sobre un árbol que tapamos
+        // [openedPanel] es una inferencia nuestra sobre un árbol que tapamos
         // nosotros, y se confirmaría la racha a sí misma.
         val steady = countModeRead(read)
 
@@ -376,8 +433,9 @@ class VideoBoostService : AccessibilityService() {
             // racha quedaría colgada esperando el próximo evento de la cámara,
             // y una sesión de video de verdad podría quedarse sin activar.
             // Acotado por [MAX_GATE_RETRIES], igual que la espera de la guarda.
-            if (read == CameraMode.UNKNOWN && !steady && panelOpenedFor == null &&
+            if (read == CameraMode.UNKNOWN && !steady && openedPanel == null &&
                 lastModeRead != null && lastModeRead != CameraMode.OTHER &&
+                lastModeRead != CameraMode.PHOTO &&
                 gateRetries++ < MAX_GATE_RETRIES
             ) {
                 retry()
@@ -392,7 +450,7 @@ class VideoBoostService : AccessibilityService() {
         // está, no sobre el que la cámara mostró de paso mientras abría. Con
         // nuestro propio panel abierto no aplica: ahí ya estamos comprometidos
         // con ese modo y la lectura es de nuestro panel, no del visor.
-        if (panelOpenedFor == null && !steady) {
+        if (openedPanel == null && !steady && !photoToVideo) {
             Log.d(
                 TAG,
                 "Modo $mode inestable (lectura $sameModeReads de ${Prefs.modeConfirmReads(this)}); espero",
@@ -407,7 +465,8 @@ class VideoBoostService : AccessibilityService() {
             // modo actuamos y cuánto tardó en quedarse quieto.
             modeLogged = true
             val veces = if (sameModeReads == 1) "lectura" else "lecturas"
-            Log.i(TAG, "Modo al abrir la cámara: $mode (confirmado en $sameModeReads $veces)")
+            val confirmation = if (photoToVideo) "cambio desde Foto" else "confirmado en $sameModeReads $veces"
+            Log.i(TAG, "Modo al abrir la cámara: $mode ($confirmation)")
         }
         if (target != currentMode) {
             currentMode = target
@@ -423,7 +482,7 @@ class VideoBoostService : AccessibilityService() {
         // Caso 1: la fila "Video Boost" ya está a la vista (panel abierto).
         val onButton = findVideoBoostOnButton(root)
         if (onButton != null) {
-            ensureSelected(onButton, target)
+            ensureSelected(root, camera, onButton, target)
             return
         }
 
@@ -445,7 +504,7 @@ class VideoBoostService : AccessibilityService() {
             if (entry.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 lastEntryClickMs = now
                 entryClicks++
-                panelOpenedFor = target
+                openedPanel = SettingsPanel(target, camera, root.windowId)
                 handler.postDelayed(attemptRunnable, PANEL_SETTLE_MS)
             } else {
                 retry()
@@ -461,51 +520,99 @@ class VideoBoostService : AccessibilityService() {
         handler.postDelayed(attemptRunnable, ATTEMPT_DELAY_MS)
     }
 
-    /**
-     * El modo viaja por parámetro hasta que se marca resuelto, en vez de leerse
-     * de [currentMode] cuando el callback corre: el click emite eventos de
-     * cámara que reagendan [attemptRunnable], y ese intento intercalado puede
-     * reescribir el campo si el usuario cambió de modo en el medio. Leerlo
-     * tarde marcaría resuelto el modo equivocado.
-     */
-    private fun ensureSelected(onButton: AccessibilityNodeInfo, mode: CameraMode) {
+    private fun ensureSelected(
+        root: AccessibilityNodeInfo,
+        camera: String,
+        onButton: AccessibilityNodeInfo,
+        mode: CameraMode,
+    ) {
         if (onButton.isSelected) {
             Log.i(TAG, "Video Boost ya estaba activo ($mode)")
-            finishMode(mode)
+            closeOpenedPanel(root, mode, onButton)
+            markHandled(mode)
             return
         }
 
         Log.i(TAG, "Activando Video Boost ($mode)")
         if (onButton.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
-            handler.postDelayed({ verifyAndClose(mode) }, PANEL_SETTLE_MS)
+            pendingToggle = PendingToggle(mode, camera, onButton)
+            handler.postDelayed(verifyRunnable, PANEL_SETTLE_MS)
         } else {
             retry()
         }
     }
 
-    private fun verifyAndClose(mode: CameraMode) {
-        val root = rootInActiveWindow ?: run { finishMode(mode); return }
+    private fun verifyAndClose() {
+        val (mode, camera, clickedButton) = pendingToggle ?: return
+        pendingToggle = null
+
+        val root = rootInActiveWindow
+        if (!Prefs.featureEnabled(this) || camera != cameraPackage() ||
+            root == null || root.packageName?.toString() != camera ||
+            root.windowId != clickedButton.windowId
+        ) {
+            openedPanel = null
+            return
+        }
+
+        idScan = null
+        val read = readMode(root, camera).mode
+        modeWithOpenPanel(root, camera, read)
+        if (read != CameraMode.UNKNOWN && read != mode) {
+            handler.post(attemptRunnable)
+            return
+        }
+
         val onButton = findVideoBoostOnButton(root)
-        if (onButton != null && !onButton.isSelected) {
+        if (onButton == null || onButton != clickedButton ||
+            !onButton.refresh() || !onButton.isVisibleToUser
+        ) {
+            Log.d(TAG, "El control de Video Boost ya no está visible; activación sin confirmar ($mode)")
+            giveUp(mode)
+            return
+        }
+        if (!onButton.isSelected) {
             Log.w(TAG, "El botón 'on' sigue sin seleccionar tras el click; reintento")
             retry()
             return
         }
         Log.i(TAG, "Video Boost activado y verificado ($mode)")
+        closeOpenedPanel(root, mode, onButton)
+        markHandled(mode)
         // Confirmación opcional (apagada por defecto). Va acá y no en el camino
         // de "ya estaba activo": avisar de algo que no hicimos sería ruido.
         Notifications.showActivated(this)
-        finishMode(mode)
     }
 
-    /** Marca resuelto el modo y deja el visor como estaba. */
-    private fun finishMode(mode: CameraMode) {
-        markHandled(mode)
-        if (panelOpenedFor == mode) {
-            // Dejar el visor limpio como lo encontró el usuario.
-            handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 100L)
-            panelOpenedFor = null
+    private fun modeWithOpenPanel(
+        root: AccessibilityNodeInfo,
+        camera: String,
+        read: CameraMode,
+    ): CameraMode {
+        val panel = openedPanel ?: return read
+        if (panel.camera != camera || panel.windowId != root.windowId ||
+            (read != CameraMode.UNKNOWN && read != panel.mode)
+        ) {
+            openedPanel = null
+            return read
         }
+        return panel.mode
+    }
+
+    /** Se llama en el mismo turno en que se vio la fila de Video Boost. */
+    private fun closeOpenedPanel(
+        root: AccessibilityNodeInfo,
+        mode: CameraMode,
+        onButton: AccessibilityNodeInfo,
+    ) {
+        val panel = openedPanel ?: return
+        if (panel.mode != mode) return
+        openedPanel = null
+        if (panel.camera != root.packageName?.toString() || panel.windowId != root.windowId ||
+            onButton.windowId != panel.windowId || rootInActiveWindow != root ||
+            !onButton.refresh() || !onButton.isVisibleToUser
+        ) return
+        performGlobalAction(GLOBAL_ACTION_BACK)
     }
 
     /**
@@ -517,7 +624,7 @@ class VideoBoostService : AccessibilityService() {
      */
     private fun giveUp(mode: CameraMode) {
         markHandled(mode)
-        if (panelOpenedFor == mode) panelOpenedFor = null
+        if (openedPanel?.mode == mode) openedPanel = null
     }
 
     private fun markHandled(mode: CameraMode) {
@@ -526,15 +633,9 @@ class VideoBoostService : AccessibilityService() {
             CameraMode.MAGIC_CAPTURE -> magicHandled = true
             else -> Unit
         }
-        // Los contadores y el intento agendado son del modo EN CURSO, que puede
-        // no ser este: [verifyAndClose] corre con retardo, y si el usuario
-        // cambió de modo en el medio ya hay otro resolviéndose. Pisarlos le
-        // regalaría intentos de más y le cancelaría el sondeo.
-        if (currentMode == null || currentMode == mode) {
-            currentMode = null
-            resetCounters()
-            handler.removeCallbacks(attemptRunnable)
-        }
+        currentMode = null
+        resetCounters()
+        handler.removeCallbacks(attemptRunnable)
     }
 
     // ---------- Prueba de la app de cámara ----------
@@ -556,13 +657,14 @@ class VideoBoostService : AccessibilityService() {
         }
         attempts++
 
-        val read = readMode(root, camera)
-        val mode = if (read == CameraMode.UNKNOWN) panelOpenedFor ?: read else read
+        val read = readMode(root, camera).mode
+        val mode = modeWithOpenPanel(root, camera, read)
         if (mode == CameraMode.VIDEO) probeSawVideoMode = true
 
         // La fila está a la vista: es la respuesta, y acá se termina.
         val onButton = findVideoBoostOnButton(root)
         if (onButton != null) {
+            closeOpenedPanel(root, mode, onButton)
             reportProbe(
                 camera,
                 if (onButton.isSelected) CameraProbe.Result.FOUND_ALREADY_ON
@@ -602,7 +704,7 @@ class VideoBoostService : AccessibilityService() {
             if (entry.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
                 lastEntryClickMs = now
                 entryClicks++
-                panelOpenedFor = CameraMode.VIDEO
+                openedPanel = SettingsPanel(CameraMode.VIDEO, camera, root.windowId)
                 handler.postDelayed(attemptRunnable, PANEL_SETTLE_MS)
             } else {
                 retry()
@@ -638,11 +740,7 @@ class VideoBoostService : AccessibilityService() {
         currentMode = null
         resetCounters()
         handler.removeCallbacks(attemptRunnable)
-        if (panelOpenedFor != null) {
-            // El panel lo abrimos nosotros: dejar el visor como lo encontró.
-            handler.postDelayed({ performGlobalAction(GLOBAL_ACTION_BACK) }, 100L)
-            panelOpenedFor = null
-        }
+        openedPanel = null
     }
 
     private fun setMagicAbsent(value: Boolean) {
@@ -761,7 +859,7 @@ class VideoBoostService : AccessibilityService() {
      * ausente el modo en cuanto abríamos nuestro propio panel, justo en los
      * teléfonos que lo tienen.
      */
-    private fun readMode(root: AccessibilityNodeInfo, camera: String): CameraMode {
+    private fun readMode(root: AccessibilityNodeInfo, camera: String): ModeReading {
         val lang = systemLanguage()
         val magicLabels = CameraLabels.magicCaptureModeLabels(lang)
         val switcher = nodesByViewId(root, camera, Selectors.SUPERMODE_SWITCHER_SUFFIX)
@@ -782,17 +880,17 @@ class VideoBoostService : AccessibilityService() {
                 setMagicAbsent(true)
             }
             when (tab.viewIdResourceName) {
-                Selectors.PHOTO_SUPERMODE_TAG -> return CameraMode.OTHER
+                Selectors.PHOTO_SUPERMODE_TAG -> return ModeReading(CameraMode.PHOTO)
                 // Dentro de Video, el submodo (Video, Cámara lenta...) lo dice el carrusel.
                 Selectors.VIDEO_SUPERMODE_TAG -> Unit
                 else -> if (isMagicCaptureTab(tab, magicLabels, depth = 0)) {
-                    return CameraMode.MAGIC_CAPTURE
+                    return ModeReading(CameraMode.MAGIC_CAPTURE)
                 }
             }
         }
         val selected = nodesByViewId(root, camera, Selectors.MODE_CHIP_TEXT_SUFFIX)
             .filter { it.isSelected }
-        if (selected.isEmpty()) return CameraMode.UNKNOWN
+        if (selected.isEmpty()) return ModeReading(CameraMode.UNKNOWN)
         // Carrusel legible y ni rastro del nodo del selector: una cámara que
         // no lo dibuja, así que tampoco tiene pestaña de Magic Capture. No es
         // lo mismo que "anterior a la 11" (la 10.4 ya declara ese id, y no hay
@@ -817,11 +915,15 @@ class VideoBoostService : AccessibilityService() {
         // (verificado en un Pixel 10 Pro XL: la línea saltaba en cada prueba de
         // app de cámara), y eso no dice nada del arranque: ahí se calla, o el
         // reporte vendría lleno de falsos positivos.
-        if (verdict == CameraMode.VIDEO && tab == null && !modeLogged && panelOpenedFor == null) {
+        if (verdict == CameraMode.VIDEO && tab == null && !modeLogged && openedPanel == null) {
             val selector = if (switcher == null) "ausente" else "presente"
             Log.i(TAG, "Video leído del carrusel sin pestaña marcada (selector: $selector)")
         }
-        return verdict
+        return ModeReading(
+            verdict,
+            videoTabChecked = verdict == CameraMode.VIDEO &&
+                tab?.viewIdResourceName == Selectors.VIDEO_SUPERMODE_TAG,
+        )
     }
 
     /**
@@ -903,7 +1005,7 @@ class VideoBoostService : AccessibilityService() {
             val matches = root.findAccessibilityNodeInfosByText(desc) ?: continue
             val button = matches.firstOrNull {
                 it.className == "android.widget.ImageButton" &&
-                    it.isClickable &&
+                    it.isClickable && it.isVisibleToUser &&
                     it.contentDescription?.toString()?.equals(desc, ignoreCase = true) == true
             }
             if (button != null) return button
@@ -913,7 +1015,7 @@ class VideoBoostService : AccessibilityService() {
         var label: AccessibilityNodeInfo? = null
         for (candidate in CameraLabels.videoBoostLabels(lang)) {
             val matches = root.findAccessibilityNodeInfosByText(candidate)
-            label = matches?.firstOrNull { it.isVisibleToUser } ?: matches?.firstOrNull()
+            label = matches?.firstOrNull { it.isVisibleToUser }
             if (label != null) break
         }
         if (label == null) return null
@@ -934,7 +1036,9 @@ class VideoBoostService : AccessibilityService() {
         depth: Int,
     ) {
         if (depth > 4) return
-        if (node.className == "android.widget.ImageButton" && node.isClickable) {
+        if (node.className == "android.widget.ImageButton" && node.isClickable &&
+            node.isVisibleToUser
+        ) {
             out.add(node)
         }
         for (i in 0 until node.childCount) {
@@ -951,6 +1055,10 @@ class VideoBoostService : AccessibilityService() {
 
     override fun onInterrupt() {
         handler.removeCallbacks(attemptRunnable)
+        handler.removeCallbacks(verifyRunnable)
+        pendingToggle = null
+        openedPanel = null
+        photoWindowId = null
     }
 
     /** Nombre visible de una app instalada, o null si no se puede resolver. */
@@ -958,7 +1066,8 @@ class VideoBoostService : AccessibilityService() {
 
     override fun onDestroy() {
         if (instance === this) instance = null
-        handler.removeCallbacks(attemptRunnable)
+        resetSession()
+        handler.removeCallbacks(resetCheckRunnable)
         // En siempre activo este servicio es lo único que corre: si murió,
         // nadie queda para notar que fue un UiAutomation ajeno quien lo tumbó.
         // El job comprueba más tarde y repara solo si esa es la causa.
